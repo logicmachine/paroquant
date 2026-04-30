@@ -99,7 +99,7 @@ class ParoQuantConfig(QuantizationConfig):
             zero_point=cls.get_from_keys_or(config, ["zero_point"], True),
         )
 
-    def maybe_update_config(self, model_name: str, revision: str | None = None):
+    def maybe_update_config(self, model_name: str, hf_config=None, revision: str | None = None):
         """Auto-detect unquantized layers from safetensors metadata."""
         if self.modules_to_not_convert:
             return
@@ -288,3 +288,12 @@ class ParoQuantLinearMethod(AWQMarlinLinearMethod):
         if bias is not None:
             result = result + bias
         return result
+
+
+def register() -> None:
+    """vLLM general plugin entry point (``vllm.general_plugins``).
+
+    Registration of ``ParoQuantConfig`` and ``torch.ops.rotation.rotate``
+    already happens as module-level side effects above.  This callable exists
+    solely so vLLM's plugin loader has a target to invoke.
+    """

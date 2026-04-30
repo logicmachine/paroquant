@@ -8,7 +8,6 @@ import torch.distributed as dist
 from transformers import AutoTokenizer
 from vllm import AsyncEngineArgs, AsyncLLMEngine, SamplingParams
 
-import paroquant.inference.backends.vllm.plugin  # noqa: F401 — registers quantization config
 from paroquant.inference.base import BaseGenerator, GenerationParams
 
 
