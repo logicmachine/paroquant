@@ -5,17 +5,21 @@ import logging
 import math
 import random
 import warnings
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 import torch
 import torch.nn as nn
 from datasets import load_dataset
 from tqdm import tqdm
-from transformers import AutoModelForCausalLM, AutoTokenizer, AutoConfig
+from transformers import AutoModel, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer, AutoConfig
 from contextlib import suppress
 
 
 def get_blocks(model: nn.Module) -> nn.ModuleList:
+    # DFlashDraftModel exposes .layers directly at the top level (no .model wrapper)
+    if type(model).__name__ == "DFlashDraftModel":
+        return model.layers
+
     if hasattr(model, "model") and hasattr(model.model, "language_model"):
         model = model.model.language_model
     elif hasattr(model, "model"):
@@ -55,9 +59,22 @@ def set_module_by_name(layer, name, new_module):
         setattr(layer, name, new_module)
 
 
-def load_model(model_path: str, device_map: str | None = None, dtype=torch.float32, **kwargs) -> nn.Module:
-    model = AutoModelForCausalLM.from_pretrained(model_path, device_map=device_map, dtype=dtype, **kwargs)
-    return model
+def load_model(
+    model_path: str,
+    device_map: str | None = None,
+    dtype=torch.float32,
+    *,
+    model_kind: Literal["causal_lm", "image_text_to_text", "dflash_draft"] = "causal_lm",
+    **kwargs,
+) -> nn.Module:
+    if model_kind == "dflash_draft":
+        return AutoModel.from_pretrained(model_path, device_map=device_map, dtype=dtype, trust_remote_code=True, **kwargs)
+    if model_kind == "image_text_to_text":
+        try:
+            return AutoModelForImageTextToText.from_pretrained(model_path, device_map=device_map, dtype=dtype, **kwargs)
+        except (ValueError, KeyError):
+            pass
+    return AutoModelForCausalLM.from_pretrained(model_path, device_map=device_map, dtype=dtype, **kwargs)
 
 
 def load_tokenizer(model_path: str, **kwargs) -> AutoTokenizer:
@@ -80,6 +97,13 @@ def move_embed(model, device):
 
     if hasattr(model, "rotary_emb"):
         model.rotary_emb = model.rotary_emb.to(device)
+
+
+def move_dflash_aux(model: nn.Module, device) -> None:
+    """Move DFlashDraftModel top-level modules (fc, hidden_norm, norm, rotary_emb) to device."""
+    for attr in ("fc", "hidden_norm", "norm", "rotary_emb"):
+        if hasattr(model, attr):
+            setattr(model, attr, getattr(model, attr).to(device))
 
 
 def empty_cache():
@@ -255,6 +279,71 @@ def catch_first_layer_input_and_all_layer_kwargs(
         inps = inps[0]
 
     return inps, kwargs_list
+
+
+@torch.no_grad()
+def catch_first_layer_input_for_dflash(
+    draft: nn.Module,
+    layers: nn.ModuleList,
+    *,
+    target_hidden_raw_batches: list[torch.Tensor],
+    noise_embedding_batches: list[torch.Tensor],
+    position_ids_batches: list[torch.Tensor],
+    attention_mask_batches: list[torch.Tensor | None],
+    device: str | torch.device,
+) -> tuple[list[torch.Tensor], list[torch.Tensor], dict]:
+    """
+    Capture layer-0 inputs by temporarily replacing layers[0] with a catcher.
+
+    Returns:
+        h_in_batches      : list of hidden_states tensors on CPU (noise side)
+        th_in_batches     : list of compressed target_hidden tensors on CPU
+        shared_kwargs     : dict with position_embeddings etc. (from first batch, broadcast-safe)
+    """
+    h_in_batches: list[torch.Tensor] = []
+    th_in_batches: list[torch.Tensor] = []
+    captured_kwargs: dict = {}
+
+    class _DFlashCatcher(nn.Module):
+        def __init__(self, module):
+            super().__init__()
+            object.__setattr__(self, "module", module)
+
+        def forward(self, target_hidden=None, hidden_states=None, **kwargs):
+            h_in_batches.append(hidden_states.cpu())
+            th_in_batches.append(target_hidden.cpu())
+            if not captured_kwargs:
+                for k, v in kwargs.items():
+                    if k not in ("past_key_value", "past_key_values", "use_cache"):
+                        captured_kwargs[k] = v
+            raise ValueError  # stop the forward pass
+
+        def __getattr__(self, name: str):
+            return getattr(self.module, name)
+
+    original_layer = layers[0]
+    layers[0] = _DFlashCatcher(original_layer)
+    draft_dtype = next(draft.parameters()).dtype
+
+    try:
+        for raw, noise_emb, pos_ids, attn_mask in zip(
+            target_hidden_raw_batches, noise_embedding_batches, position_ids_batches, attention_mask_batches
+        ):
+            raw = raw.to(device).to(draft_dtype)
+            noise_emb = noise_emb.to(device).to(draft_dtype)
+            pos_ids = pos_ids.to(device)
+            with suppress(ValueError):
+                draft(
+                    position_ids=pos_ids,
+                    attention_mask=attn_mask,
+                    noise_embedding=noise_emb,
+                    target_hidden=raw,
+                    use_cache=False,
+                )
+    finally:
+        layers[0] = original_layer
+
+    return h_in_batches, th_in_batches, captured_kwargs
 
 
 class CachedTensorShards:

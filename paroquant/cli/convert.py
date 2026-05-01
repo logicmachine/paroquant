@@ -18,7 +18,7 @@ from paroquant.optim.util import get_named_linears, set_module_by_name
 
 
 _AWQ_REORDER = (0, 2, 4, 6, 1, 3, 5, 7)
-_LAYER_PATHS = ["model.layers", "model.language_model.layers", "language_model.layers"]
+_LAYER_PATHS = ["model.layers", "model.language_model.layers", "language_model.layers", "layers"]
 
 
 def _resolve_source_dir(model_id: str) -> Path:
@@ -106,8 +106,11 @@ def _write_config_json(
     output_cfg.write_text(json.dumps(config, indent=2) + "\n")
 
 
-def _load_model(model_id: str, device_map: str = "cpu") -> torch.nn.Module:
+def _load_model(model_id: str, device_map: str = "cpu", *, draft_mode: str = "none") -> torch.nn.Module:
     kwargs = dict(torch_dtype=torch.float16, device_map=device_map, low_cpu_mem_usage=True, trust_remote_code=True)
+    if draft_mode == "dflash":
+        from transformers import AutoModel
+        return AutoModel.from_pretrained(model_id, **kwargs)
     try:
         return AutoModelForImageTextToText.from_pretrained(model_id, **kwargs)
     except (ValueError, KeyError):
@@ -205,7 +208,7 @@ def _to_awq_buffers(
 
 
 @torch.no_grad()
-def _convert_pseudo(model: torch.nn.Module, result_dir: Path) -> int:
+def _convert_pseudo(model: torch.nn.Module, result_dir: Path, *, include_fc: bool = False) -> int:
     from paroquant.optim.qlinear import PseudoQuantizedLinear
 
     blocks = _get_blocks(model)
@@ -234,6 +237,17 @@ def _convert_pseudo(model: torch.nn.Module, result_dir: Path) -> int:
                 raise NotImplementedError(f"Unsupported module type: {type(module)}")
             count += 1
         layer.cpu()
+
+    if include_fc and hasattr(model, "fc"):
+        pt_file = result_dir / "top.fc.pt"
+        if pt_file.exists():
+            sd = torch.load(pt_file, weights_only=False, map_location="cuda")
+            model.fc = model.fc.cuda()
+            qlinear = PseudoQuantizedLinear.from_state_dict(sd)
+            model.fc.weight.data.copy_(qlinear.pseudo_weight())
+            model.fc.cpu()
+            count += 1
+
     return count
 
 
@@ -410,6 +424,8 @@ def _inject_quantized_moe_state_dict(
 def _convert_real(
     model: torch.nn.Module,
     result_dir: Path,
+    *,
+    include_fc: bool = False,
 ) -> tuple[int, dict[str, Any] | None, dict[str, torch.Tensor]]:
     from paroquant.inference.backends.transformers.modules import RotateQuantizedLinear
 
@@ -455,6 +471,29 @@ def _convert_real(
         layer.cpu()
         torch.cuda.empty_cache()
 
+    if include_fc and hasattr(model, "fc"):
+        pt_file = result_dir / "top.fc.pt"
+        if pt_file.exists():
+            from paroquant.inference.backends.transformers.modules import RotateQuantizedLinear
+            sd = torch.load(pt_file, weights_only=False, map_location="cpu")
+            fc_module = model.fc
+            buffers_fc, bits_fc, group_size_fc, krot_fc = _quantize_layer(sd, device="cuda")
+            rl = RotateQuantizedLinear(
+                fc_module.in_features,
+                fc_module.out_features,
+                bias=fc_module.bias is not None,
+                group_size=group_size_fc,
+                bits=bits_fc,
+                krot=krot_fc,
+            )
+            rl.load_state_dict(buffers_fc, strict=False)
+            model.fc = rl
+            bits = bits or bits_fc
+            group_size = group_size or group_size_fc
+            krot = krot or krot_fc
+            count += 1
+            torch.cuda.empty_cache()
+
     quant_config = {
         "quant_method": "paroquant",
         "bits": bits,
@@ -472,6 +511,9 @@ def main() -> None:
     parser.add_argument("--result-dir", type=str, required=True)
     parser.add_argument("--output-path", type=str, required=True)
     parser.add_argument("--mode", choices=["real", "pseudo"], default="real")
+    parser.add_argument("--draft-mode", choices=["none", "dflash"], default="none", dest="draft_mode")
+    parser.add_argument("--include-fc", action="store_true", dest="include_fc",
+                        help="Also quantize the top-level fc projection (DFlash draft only).")
     args = parser.parse_args()
 
     if not torch.cuda.is_available():
@@ -482,14 +524,14 @@ def main() -> None:
         raise FileNotFoundError(f"Result directory not found: {result_dir}")
 
     source_dir = _resolve_source_dir(args.model)
-    model = _load_model(str(source_dir), device_map="cpu" if args.mode == "real" else "cuda")
+    model = _load_model(str(source_dir), device_map="cpu" if args.mode == "real" else "cuda", draft_mode=args.draft_mode)
 
     quant_config: dict[str, Any] | None = None
     save_state_dict: dict[str, torch.Tensor] | None = None
     if args.mode == "pseudo":
-        count = _convert_pseudo(model, result_dir)
+        count = _convert_pseudo(model, result_dir, include_fc=args.include_fc)
     else:
-        count, quant_config, save_state_dict = _convert_real(model, result_dir)
+        count, quant_config, save_state_dict = _convert_real(model, result_dir, include_fc=args.include_fc)
         model.config.quantization_config = quant_config
 
     if count == 0:
@@ -509,7 +551,7 @@ def main() -> None:
     if not any(_is_safetensor_related(p) for p in output_path.rglob("*") if p.is_file()):
         raise RuntimeError("No safetensors artifacts were generated.")
 
-    print(f"Converted {count} layers ({args.mode}) → {output_path}")
+    print(f"Converted {count} modules ({args.mode}) → {output_path}")
 
 
 if __name__ == "__main__":

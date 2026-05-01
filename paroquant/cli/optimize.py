@@ -19,16 +19,19 @@ from paroquant.optim.util import (
     set_module_by_name,
     load_model,
     move_embed,
+    move_dflash_aux,
     load_tokenizer,
     get_blocks,
     get_calib_dataset,
     get_mixed_calib_dataset,
     catch_first_layer_input_and_all_layer_kwargs,
+    catch_first_layer_input_for_dflash,
     get_named_linears,
     empty_cache,
     logger,
     CachedTensorShards,
 )
+from paroquant.optim.dflash_calib import build_dflash_calibration_batches
 from paroquant.optim.rotation import transform_to_kernel_data
 
 
@@ -88,6 +91,17 @@ class Config:
 
     use_wandb: bool = False
 
+    # DFlash draft model quantization options
+    draft_mode: Literal["none", "dflash"] = "none"
+    # Path to the target model (required when draft_mode == "dflash").
+    target_model: str | None = None
+    target_dtype: Literal["float16", "bfloat16"] = "bfloat16"
+    draft_dtype: Literal["float16", "bfloat16"] = "bfloat16"
+    # How to build noise_embedding: block masking matches DFlash's inference distribution.
+    noise_mask: Literal["none", "block", "random"] = "block"
+    # Whether to also quantize the top-level fc projection (12800→2560).
+    include_fc: bool = False
+
 
 def setup_wandb(args: Config) -> wandb.Run | None:
     if not args.use_wandb:
@@ -130,53 +144,157 @@ def main():
     with open(output_dir / "args.json", "w") as f:
         json.dump(vars(args), f, indent=2)
 
-    # Load model.
-    model = load_model(args.model, device_map="cpu", dtype=torch.float16)
-    move_embed(model, device)
-    tokenizer = load_tokenizer(args.model)
-    blocks = get_blocks(model)
+    # Resolve dtype helper
+    def _str_to_dtype(s: str) -> torch.dtype:
+        return torch.bfloat16 if s == "bfloat16" else torch.float16
 
-    # Get calibration dataset.
-    samples = get_mixed_calib_dataset(
-        args.datasets,
-        tokenizer=tokenizer,
-        n_samples=args.train_size,
-        block_size=args.seqlen,
-        seed=args.seed,
-        split="train",
-    )
-    samples = torch.stack(samples, dim=0).to(device)
+    if args.draft_mode == "dflash":
+        # ── DFlash draft model quantization ──────────────────────────────────
+        if args.target_model is None:
+            raise ValueError("--target-model is required when --draft-mode dflash")
 
-    val_samples = get_calib_dataset(
-        args.val_dataset,
-        tokenizer=tokenizer,
-        n_samples=args.validation_size,
-        block_size=args.seqlen,
-        seed=args.seed,
-        split="validation",
-    )
-    val_samples = torch.stack(val_samples, dim=0).to(device)
+        target_dtype = _str_to_dtype(args.target_dtype)
+        draft_dtype = _str_to_dtype(args.draft_dtype)
 
-    # Capture first layer's input.
-    logger.info("Capturing first layer input and layer kwargs...")
-    blocks[0].to(device)
-    og_layer_input_batches, kwargs_list = catch_first_layer_input_and_all_layer_kwargs(
-        model,
-        blocks,
-        samples,
-        batch_size=args.batch_size,
-    )
-    val_batch_size = args.val_batch_size or args.batch_size
-    og_layer_val_input_batches, _ = catch_first_layer_input_and_all_layer_kwargs(
-        model,
-        blocks,
-        val_samples,
-        batch_size=val_batch_size,
-    )
-    blocks[0].cpu()
+        logger.info(f"Loading target model from {args.target_model} ...")
+        target = load_model(args.target_model, device_map=device, dtype=target_dtype, model_kind="image_text_to_text")
+        target.eval()
 
-    del samples
-    empty_cache()
+        logger.info(f"Loading DFlash draft model from {args.model} ...")
+        model = load_model(args.model, device_map="cpu", dtype=draft_dtype, model_kind="dflash_draft")
+        model.eval()
+
+        # Tokenizer comes from the target model
+        tokenizer = load_tokenizer(args.target_model)
+
+        samples_list = get_mixed_calib_dataset(
+            args.datasets,
+            tokenizer=tokenizer,
+            n_samples=args.train_size,
+            block_size=args.seqlen,
+            seed=args.seed,
+            split="train",
+        )
+        val_samples_list = get_calib_dataset(
+            args.val_dataset,
+            tokenizer=tokenizer,
+            n_samples=args.validation_size,
+            block_size=args.seqlen,
+            seed=args.seed,
+            split="validation",
+        )
+        samples_stacked = torch.stack(samples_list, dim=0)          # (N, T) on CPU
+        val_samples_stacked = torch.stack(val_samples_list, dim=0)  # (M, T) on CPU
+
+        logger.info("Building DFlash calibration batches from target model...")
+        train_calib = build_dflash_calibration_batches(
+            target,
+            samples_stacked,
+            target_layer_ids=model.target_layer_ids,
+            mask_token_id=model.mask_token_id,
+            block_size=model.block_size,
+            noise_mask=args.noise_mask,
+            device=device,
+            target_dtype=target_dtype,
+            batch_size=args.batch_size,
+        )
+        val_batch_size = args.val_batch_size or args.batch_size
+        val_calib = build_dflash_calibration_batches(
+            target,
+            val_samples_stacked,
+            target_layer_ids=model.target_layer_ids,
+            mask_token_id=model.mask_token_id,
+            block_size=model.block_size,
+            noise_mask=args.noise_mask,
+            device=device,
+            target_dtype=target_dtype,
+            batch_size=val_batch_size,
+        )
+
+        # Target is no longer needed after calibration batches are built.
+        target.cpu()
+        del target
+        empty_cache()
+
+        blocks = get_blocks(model)
+        move_dflash_aux(model, device)
+
+        # Move layer 0 to device so the draft forward pass can run.
+        blocks[0].to(device)
+        logger.info("Capturing DFlash first layer inputs...")
+        og_layer_input_batches, og_extra_batches, kwargs_list_shared = catch_first_layer_input_for_dflash(
+            model,
+            blocks,
+            device=device,
+            **train_calib,
+        )
+        og_layer_val_input_batches, og_val_extra_batches, _ = catch_first_layer_input_for_dflash(
+            model,
+            blocks,
+            device=device,
+            **val_calib,
+        )
+        blocks[0].cpu()
+
+        # kwargs_list is the same for all 5 DFlash layers (position_embeddings etc.)
+        kwargs_list = [kwargs_list_shared] * len(blocks)
+
+        # Store extra (target_hidden) batches alongside input batches for the loop below.
+        _dflash_train_extra = og_extra_batches
+        _dflash_val_extra = og_val_extra_batches
+        _is_dflash = True
+
+        del samples_stacked, val_samples_stacked, train_calib, val_calib
+        empty_cache()
+
+    else:
+        # ── Standard model quantization ───────────────────────────────────────
+        _is_dflash = False
+
+        model = load_model(args.model, device_map="cpu", dtype=torch.float16)
+        move_embed(model, device)
+        tokenizer = load_tokenizer(args.model)
+        blocks = get_blocks(model)
+
+        samples = get_mixed_calib_dataset(
+            args.datasets,
+            tokenizer=tokenizer,
+            n_samples=args.train_size,
+            block_size=args.seqlen,
+            seed=args.seed,
+            split="train",
+        )
+        samples = torch.stack(samples, dim=0).to(device)
+
+        val_samples = get_calib_dataset(
+            args.val_dataset,
+            tokenizer=tokenizer,
+            n_samples=args.validation_size,
+            block_size=args.seqlen,
+            seed=args.seed,
+            split="validation",
+        )
+        val_samples = torch.stack(val_samples, dim=0).to(device)
+
+        logger.info("Capturing first layer input and layer kwargs...")
+        blocks[0].to(device)
+        og_layer_input_batches, kwargs_list = catch_first_layer_input_and_all_layer_kwargs(
+            model,
+            blocks,
+            samples,
+            batch_size=args.batch_size,
+        )
+        val_batch_size = args.val_batch_size or args.batch_size
+        og_layer_val_input_batches, _ = catch_first_layer_input_and_all_layer_kwargs(
+            model,
+            blocks,
+            val_samples,
+            batch_size=val_batch_size,
+        )
+        blocks[0].cpu()
+
+        del samples
+        empty_cache()
 
     @torch.no_grad()
     def forward_layer_batch(
@@ -186,12 +304,31 @@ def main():
         store_device: torch.device,
         dtype: torch.dtype = torch.float16,
         cast_to_dtype: torch.dtype = torch.float16,
+        *,
+        extra_input_batched: list[torch.Tensor] | None = None,
+        input_argname: str | None = None,
+        extra_input_argname: str | None = None,
     ) -> list[torch.Tensor]:
         output_batched = []
 
+        def _cast_kwarg(v, dtype, device):
+            if isinstance(v, torch.Tensor) and v.is_floating_point():
+                return v.to(dtype=dtype, device=device)
+            if isinstance(v, tuple):
+                return tuple(_cast_kwarg(t, dtype, device) for t in v)
+            return v
+
         layer.to(device).to(dtype=dtype)
-        for input_batch in input_batched:
-            output = layer(input_batch.to(dtype).to(device), **kwargs)
+        src = zip(input_batched, extra_input_batched) if extra_input_batched is not None else ((b, None) for b in input_batched)
+        for input_batch, extra_batch in src:
+            call_kwargs = {k: _cast_kwarg(v, dtype, device) for k, v in kwargs.items()}
+            if extra_input_argname is not None and extra_batch is not None:
+                call_kwargs[extra_input_argname] = extra_batch.to(dtype).to(device)
+            if input_argname is not None:
+                call_kwargs[input_argname] = input_batch.to(dtype).to(device)
+                output = layer(**call_kwargs)
+            else:
+                output = layer(input_batch.to(dtype).to(device), **call_kwargs)
             if isinstance(output, tuple):
                 output = output[0]
             if output.dtype != cast_to_dtype:
@@ -239,16 +376,33 @@ def main():
             if hasattr(pseudo_module, "enable_checkpoint"):
                 pseudo_module.enable_checkpoint = enable
 
+    # DFlash-specific kwargs for forward_layer_batch and optimize_module
+    _dflash_fwd_kwargs = dict(
+        extra_input_batched=None,
+        input_argname="hidden_states",
+        extra_input_argname="target_hidden",
+    ) if _is_dflash else {}
+    _dflash_opt_kwargs = dict(
+        input_argname="hidden_states",
+        extra_input_argname="target_hidden",
+    ) if _is_dflash else {}
+
     # Layerwise, multi-stage optimization.
     for layer_idx, layer in enumerate(tqdm(blocks)):
         empty_cache()
+
+        # For DFlash, target_hidden is the same for all layers (full-sequence compressed context).
+        layer_extra = _dflash_train_extra if _is_dflash else None
+        layer_val_extra = _dflash_val_extra if _is_dflash else None
+
         logger.info(f"Capturing original layer output...")
-        # Original output of this layer.
         og_layer_output_batches = forward_layer_batch(
-            layer, og_layer_input_batches, kwargs_list[layer_idx], store_device="cpu"
+            layer, og_layer_input_batches, kwargs_list[layer_idx], store_device="cpu",
+            **{**_dflash_fwd_kwargs, "extra_input_batched": layer_extra},
         )
         og_layer_val_output_batches = forward_layer_batch(
-            layer, og_layer_val_input_batches, kwargs_list[layer_idx], store_device="cpu"
+            layer, og_layer_val_input_batches, kwargs_list[layer_idx], store_device="cpu",
+            **{**_dflash_fwd_kwargs, "extra_input_batched": layer_val_extra},
         )
 
         if layer_idx > 0:
@@ -266,6 +420,14 @@ def main():
 
         val_input_batches = [b.to(device) for b in layer_val_input_batches]
         val_output_batches = [b.to(device) for b in og_layer_val_output_batches]
+
+        # For DFlash: wrap extra (target_hidden) batches in CachedTensorShards too.
+        if _is_dflash:
+            train_extra_shards = CachedTensorShards(layer_extra, args.cache_shards, target_device=device)
+            val_extra_tensors = [b.to(device) for b in layer_val_extra]
+        else:
+            train_extra_shards = None
+            val_extra_tensors = None
 
         # Freeze all parameters
         for param in layer.parameters():
@@ -426,10 +588,17 @@ def main():
                     f"{', '.join([k for k in step_params_dict])}"
                 )
 
+                if _is_dflash:
+                    train_set = (train_input_batches, train_extra_shards, train_output_batches)
+                    val_set = (val_input_batches, val_extra_tensors, val_output_batches)
+                else:
+                    train_set = (train_input_batches, train_output_batches)
+                    val_set = (val_input_batches, val_output_batches)
+
                 layer_step = optimize_module(
                     layer,
-                    (train_input_batches, train_output_batches),
-                    (val_input_batches, val_output_batches),
+                    train_set,
+                    val_set,
                     kwargs_list[layer_idx],
                     optim_params,
                     loss_fn=args.loss,
@@ -439,6 +608,7 @@ def main():
                     post_optim_callback=_reset_named_angles,
                     metric_logger=wandb_metric_logger,
                     start_step=layer_step,
+                    **_dflash_opt_kwargs,
                 )
 
             set_checkpointing_enabled(named_pseudo_modules, False)
@@ -462,12 +632,14 @@ def main():
             layer_input_batches,
             kwargs_list[layer_idx],
             store_device="cpu",
+            **{**_dflash_fwd_kwargs, "extra_input_batched": layer_extra},
         )
         new_layer_val_output_batches = forward_layer_batch(
             layer,
             layer_val_input_batches,
             kwargs_list[layer_idx],
             store_device="cpu",
+            **{**_dflash_fwd_kwargs, "extra_input_batched": layer_val_extra},
         )
 
         og_layer_input_batches = og_layer_output_batches

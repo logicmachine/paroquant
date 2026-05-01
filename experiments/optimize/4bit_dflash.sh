@@ -1,0 +1,32 @@
+set -e
+
+draft_model_path=$1
+target_model_path=$2
+shards=$3
+
+if [ -z $shards ]; then
+    shards=1
+fi
+
+python3 -m paroquant.cli.optimize \
+    --model $draft_model_path \
+    --target-model $target_model_path \
+    --draft-mode dflash \
+    --noise-mask block \
+    --params "channel_scales:0.05,angles:0.05" "weight:1e-5,quantizer:1e-6" \
+    --epochs 10 10 \
+    --group-size 128 \
+    --n-bit 4 \
+    --num-rotations 8 \
+    --datasets wikitext2 c4 redpajama \
+    --val-dataset pileval \
+    --train-size 2048 \
+    --validation-size 64 \
+    --batch-size 16 \
+    --seqlen 2048 \
+    --cache-shards $shards \
+    --output-dir ./output \
+    --resume \
+    --seed 0
+
+
