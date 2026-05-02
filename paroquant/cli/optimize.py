@@ -506,6 +506,7 @@ def main():
                     num_rotations=args.num_rotations,
                 )
                 set_module_by_name(layer, name, new_module)
+                del weight, rotation_pairs  # float32 weight copy no longer needed
             elif isinstance(old_module, Qwen3_5MoeExperts):
                 gate_up = old_module.gate_up_proj.float().view(-1, old_module.gate_up_proj.shape[-1])
                 down = old_module.down_proj.float().view(-1, old_module.down_proj.shape[-1])
@@ -545,6 +546,7 @@ def main():
                     num_rotations=args.num_rotations,
                 )
                 set_module_by_name(layer, name, new_module)
+                del gate_up, down, gate_up_rotation_pairs, down_rotation_pairs  # float32 weight copies no longer needed
             else:
                 raise NotImplementedError(f"Unsupported module type: {type(old_module)}")
 

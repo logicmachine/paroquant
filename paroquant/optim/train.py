@@ -3,7 +3,6 @@ from __future__ import annotations
 import math
 import random
 from collections.abc import Callable, Iterator
-from copy import deepcopy
 from typing import Literal
 
 import torch
@@ -180,7 +179,7 @@ def optimize_module(
         original_val_loss = loss_batches(val_input_batches, val_extra_batches, val_output_batches)
 
     best_val_loss = original_val_loss
-    best_sd = deepcopy(module.state_dict())
+    best_sd = {k: v.cpu() for k, v in module.state_dict().items()}
     current_step = start_step
     if metric_logger is not None:
         metric_logger(
@@ -244,7 +243,7 @@ def optimize_module(
 
         if val_loss_value < best_val_loss:
             best_val_loss = val_loss_value
-            best_sd = deepcopy(module.state_dict())
+            best_sd = {k: v.cpu() for k, v in module.state_dict().items()}
             early_stop_counter = 0
         else:
             early_stop_counter += 1
@@ -269,5 +268,6 @@ def optimize_module(
     progress_bar.close()
     logger.info(f"Best val loss: {best_val_loss.item()}, Original val loss: {original_val_loss.item()}")
 
-    module.load_state_dict(best_sd)
+    _device = next(module.parameters()).device
+    module.load_state_dict({k: v.to(_device) for k, v in best_sd.items()})
     return current_step

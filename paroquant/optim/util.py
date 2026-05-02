@@ -371,8 +371,9 @@ class CachedTensorShards:
             return
         self.current_shard = shard_index
         start, end = self._get_shard_range(shard_index)
-        self.cached_shard = self.batches[start:end]
-        self.cached_shard = [b.to(self.target_device) for b in self.cached_shard]
+        # Load new shard before releasing old one to avoid a transient VRAM drop.
+        new_shard = [b.to(self.target_device) for b in self.batches[start:end]]
+        self.cached_shard = new_shard
 
     def _get_shard_range(self, index: int) -> tuple[int, int]:
         if self.num_shards == 1:
