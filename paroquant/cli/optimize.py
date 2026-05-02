@@ -30,6 +30,7 @@ from paroquant.optim.util import (
     empty_cache,
     logger,
     CachedTensorShards,
+    DiskCachedBatches,
 )
 from paroquant.optim.dflash_calib import build_dflash_calibration_batches
 from paroquant.optim.rotation import transform_to_kernel_data
@@ -101,6 +102,10 @@ class Config:
     noise_mask: Literal["none", "block", "random"] = "block"
     # Whether to also quantize the top-level fc projection (12800→2560).
     include_fc: bool = False
+    # Directory for on-disk calibration cache (DFlash only). When set, target hidden
+    # states and noise embeddings are written to disk one batch at a time instead of
+    # being accumulated in host RAM. Use this to avoid OOM on large target models.
+    calib_cache_dir: str | None = None
 
 
 def setup_wandb(args: Config) -> wandb.Run | None:
@@ -186,6 +191,8 @@ def main():
         samples_stacked = torch.stack(samples_list, dim=0)          # (N, T) on CPU
         val_samples_stacked = torch.stack(val_samples_list, dim=0)  # (M, T) on CPU
 
+        calib_cache_root = Path(args.calib_cache_dir) if args.calib_cache_dir else None
+
         logger.info("Building DFlash calibration batches from target model...")
         train_calib = build_dflash_calibration_batches(
             target,
@@ -197,6 +204,7 @@ def main():
             device=device,
             target_dtype=target_dtype,
             batch_size=args.batch_size,
+            cache_dir=calib_cache_root / "train" if calib_cache_root else None,
         )
         val_batch_size = args.val_batch_size or args.batch_size
         val_calib = build_dflash_calibration_batches(
@@ -209,6 +217,7 @@ def main():
             device=device,
             target_dtype=target_dtype,
             batch_size=val_batch_size,
+            cache_dir=calib_cache_root / "val" if calib_cache_root else None,
         )
 
         # Target is no longer needed after calibration batches are built.
@@ -244,6 +253,11 @@ def main():
         _dflash_val_extra = og_val_extra_batches
         _is_dflash = True
 
+        # Release disk-cached calibration files now that first-layer inputs are captured.
+        for _calib in (train_calib, val_calib):
+            for _v in _calib.values():
+                if isinstance(_v, DiskCachedBatches):
+                    _v.cleanup()
         del samples_stacked, val_samples_stacked, train_calib, val_calib
         empty_cache()
 

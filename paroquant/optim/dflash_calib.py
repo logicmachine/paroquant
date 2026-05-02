@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Literal
 
 import torch
 import torch.nn as nn
 
-from .util import logger
+from .util import DiskCachedBatches, logger
 
 
 def _apply_block_mask(input_ids: torch.Tensor, mask_token_id: int, block_size: int) -> torch.Tensor:
@@ -39,15 +40,20 @@ def build_dflash_calibration_batches(
     device: torch.device | str,
     target_dtype: torch.dtype = torch.bfloat16,
     batch_size: int,
-) -> dict[str, list[torch.Tensor]]:
+    cache_dir: Path | None = None,
+) -> dict:
     """
     Run target model on calibration samples and produce DFlash inputs:
-      target_hidden_raw_batches : list[(B, T, num_layers * hidden_size)]  fp16 on CPU
-      noise_embedding_batches   : list[(B, T, hidden_size)]               fp16 on CPU
-      position_ids_batches      : list[(B, T)]                            long on CPU
-      attention_mask_batches    : list[None]  (DFlash attention is non-causal)
+      target_hidden_raw_batches : (B, T, num_layers * hidden_size)  fp16
+      noise_embedding_batches   : (B, T, hidden_size)               fp16
+      position_ids_batches      : (B, T)                            long on CPU
+      attention_mask_batches    : [None]  (DFlash attention is non-causal)
 
     target_hidden_raw uses UNMASKED input_ids; noise_embedding uses MASKED input_ids.
+
+    If cache_dir is provided, target_hidden_raw and noise_embedding are written to disk
+    one batch at a time (DiskCachedBatches), keeping host RAM usage to a single batch.
+    Otherwise they are accumulated as lists in CPU RAM.
     """
     target = target.to(device).to(target_dtype)
     target.eval()
@@ -60,8 +66,12 @@ def build_dflash_calibration_batches(
         logger.info(f"Truncating {N} samples to {n_complete} to ensure equal batch sizes.")
     samples = samples[:n_complete]
 
-    target_hidden_raw_batches: list[torch.Tensor] = []
-    noise_embedding_batches: list[torch.Tensor] = []
+    if cache_dir is not None:
+        target_hidden_raw_batches: list[torch.Tensor] | DiskCachedBatches = DiskCachedBatches(cache_dir / "target_hidden_raw")
+        noise_embedding_batches: list[torch.Tensor] | DiskCachedBatches = DiskCachedBatches(cache_dir / "noise_embedding")
+    else:
+        target_hidden_raw_batches = []
+        noise_embedding_batches = []
     position_ids_batches: list[torch.Tensor] = []
 
     n_batches = n_complete // batch_size

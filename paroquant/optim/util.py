@@ -5,7 +5,8 @@ import logging
 import math
 import random
 import warnings
-from typing import Literal, TypeVar
+from pathlib import Path
+from typing import Iterable, Literal, TypeVar
 
 import torch
 import torch.nn as nn
@@ -286,10 +287,10 @@ def catch_first_layer_input_for_dflash(
     draft: nn.Module,
     layers: nn.ModuleList,
     *,
-    target_hidden_raw_batches: list[torch.Tensor],
-    noise_embedding_batches: list[torch.Tensor],
-    position_ids_batches: list[torch.Tensor],
-    attention_mask_batches: list[torch.Tensor | None],
+    target_hidden_raw_batches: Iterable[torch.Tensor],
+    noise_embedding_batches: Iterable[torch.Tensor],
+    position_ids_batches: Iterable[torch.Tensor],
+    attention_mask_batches: Iterable[torch.Tensor | None],
     device: str | torch.device,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor], dict]:
     """
@@ -415,6 +416,36 @@ class CachedTensorShards:
 
         def __len__(self) -> int:
             return len(self.batches)
+
+
+class DiskCachedBatches:
+    """Disk-backed batch storage. Each tensor is written to disk immediately on append,
+    so host RAM never holds more than one batch at a time during iteration."""
+
+    def __init__(self, cache_dir: Path) -> None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        self._cache_dir = cache_dir
+        self._paths: list[Path] = []
+
+    def append(self, tensor: torch.Tensor) -> None:
+        path = self._cache_dir / f"{len(self._paths):06d}.pt"
+        torch.save(tensor.cpu(), path)
+        self._paths.append(path)
+
+    def __len__(self) -> int:
+        return len(self._paths)
+
+    def __getitem__(self, index: int) -> torch.Tensor:
+        return torch.load(self._paths[index], weights_only=True)
+
+    def __iter__(self):
+        for path in self._paths:
+            yield torch.load(path, weights_only=True)
+
+    def cleanup(self) -> None:
+        for path in self._paths:
+            path.unlink(missing_ok=True)
+        self._paths.clear()
 
 
 class CosineAnnealingParam:
