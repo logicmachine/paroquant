@@ -122,6 +122,8 @@ Want a model that's not listed? [Open an issue](https://github.com/z-lab/paroqua
 
 ## Quantize Your Own Model
 
+### For Generic Models
+
 ```bash
 git clone https://github.com/z-lab/paroquant && cd paroquant
 pip install -e ".[optim,eval]"
@@ -134,6 +136,24 @@ python -m paroquant.cli.convert \
   --model Qwen/Qwen3-8B \
   --result-dir output/Qwen3-8B \
   --output-path models/Qwen3-8B-PARO
+```
+
+### For DFlash Draft Models
+
+```bash
+git clone https://github.com/z-lab/paroquant && cd paroquant
+pip install -e ".[optim,eval]"
+
+# 1. Optimize rotation parameters
+experiments/optimize/4bit_dflash.sh z-lab/Qwen3.5-4B-DFlash Qwen/Qwen3.5-4B
+
+# 2. Export to HF checkpoint (--mode real for INT4, --mode pseudo for FP16)
+python -m paroquant.cli.convert \
+  --model z-lab/Qwen3.5-4B-DFlash \
+  --result-dir output/Qwen3.5-4B-DFlash \
+  --output-path models/Qwen3.5-4B-DFlash-PARO \
+  --mode real \
+  --draft-mode dflash
 ```
 
 ## Docker Images

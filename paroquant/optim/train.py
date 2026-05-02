@@ -3,7 +3,6 @@ from __future__ import annotations
 import math
 import random
 from collections.abc import Callable, Iterator
-from copy import deepcopy
 from typing import Literal
 
 import torch
@@ -93,8 +92,8 @@ def get_random_rotation_pairs(
 
 def optimize_module(
     module: nn.Module,
-    train_set_batches: tuple[Iterator[torch.Tensor], Iterator[torch.Tensor]],
-    val_set_batches: tuple[Iterator[torch.Tensor], Iterator[torch.Tensor]],
+    train_set_batches: tuple,  # (input, output) or (input, extra, output)
+    val_set_batches: tuple,    # same
     kwargs: dict,
     optim_params: list[dict],
     *,
@@ -105,9 +104,16 @@ def optimize_module(
     post_optim_callback: Callable[[nn.Module], None] | None = None,
     metric_logger: Callable[[dict[str, float], int], None] | None = None,
     start_step: int = 0,
+    input_argname: str | None = None,
+    extra_input_argname: str | None = None,
 ) -> int:
-    train_input_batches, train_output_batches = train_set_batches
-    val_input_batches, val_output_batches = val_set_batches
+    if len(train_set_batches) == 3:
+        train_input_batches, train_extra_batches, train_output_batches = train_set_batches
+        val_input_batches, val_extra_batches, val_output_batches = val_set_batches
+    else:
+        train_input_batches, train_output_batches = train_set_batches
+        val_input_batches, val_output_batches = val_set_batches
+        train_extra_batches = val_extra_batches = None
 
     if gradient_accumulation_steps <= 0:
         raise ValueError(f"gradient_accumulation_steps must be a positive integer, got {gradient_accumulation_steps}")
@@ -133,29 +139,47 @@ def optimize_module(
 
     progress_bar = tqdm(total=n_iter, unit="iter")
 
-    def module_output(input: torch.Tensor) -> torch.Tensor:
-        out = module(input, **kwargs)
+    def module_output(input: torch.Tensor, extra: torch.Tensor | None = None) -> torch.Tensor:
+        call_kwargs = dict(kwargs)
+        if extra_input_argname is not None and extra is not None:
+            call_kwargs[extra_input_argname] = extra
+        if input_argname is not None:
+            call_kwargs[input_argname] = input
+            out = module(**call_kwargs)
+        else:
+            out = module(input, **call_kwargs)
         if isinstance(out, tuple):
             out = out[0]
         return out
 
     @torch.no_grad()
-    def loss_batches(input_batches: Iterator[torch.Tensor], output_batches: Iterator[torch.Tensor]) -> torch.Tensor:
+    def loss_batches(
+        input_batches: Iterator[torch.Tensor],
+        extra_batches: Iterator[torch.Tensor] | None,
+        output_batches: Iterator[torch.Tensor],
+    ) -> torch.Tensor:
         total_loss = None
-        for input_batch, output_batch in zip(input_batches, output_batches):
-            output_q = module_output(input_batch)
+        iters = zip(input_batches, output_batches) if extra_batches is None else zip(input_batches, extra_batches, output_batches)
+        n = len(input_batches)
+        for item in iters:
+            if extra_batches is None:
+                input_batch, output_batch = item
+                extra_batch = None
+            else:
+                input_batch, extra_batch, output_batch = item
+            output_q = module_output(input_batch, extra_batch)
             loss_value = loss(output_batch, output_q)
             if total_loss is None:
                 total_loss = loss_value
             else:
                 total_loss += loss_value
-        return total_loss / len(input_batches)
+        return total_loss / n
 
     with torch.no_grad(), torch.amp.autocast("cuda"):
-        original_val_loss = loss_batches(val_input_batches, val_output_batches)
+        original_val_loss = loss_batches(val_input_batches, val_extra_batches, val_output_batches)
 
     best_val_loss = original_val_loss
-    best_sd = deepcopy(module.state_dict())
+    best_sd = {k: v.cpu() for k, v in module.state_dict().items()}
     current_step = start_step
     if metric_logger is not None:
         metric_logger(
@@ -173,16 +197,23 @@ def optimize_module(
         accum_counter = 0
         accum_loss = 0.0
         window_size = min(gradient_accumulation_steps, num_train_batches)
-        for batch_idx, (input_batch, output_batch) in enumerate(
-            zip(train_input_batches, train_output_batches),
-            start=1,
-        ):
+        train_iter = (
+            zip(train_input_batches, train_output_batches)
+            if train_extra_batches is None
+            else zip(train_input_batches, train_extra_batches, train_output_batches)
+        )
+        for batch_idx, item in enumerate(train_iter, start=1):
+            if train_extra_batches is None:
+                input_batch, output_batch = item
+                extra_batch = None
+            else:
+                input_batch, extra_batch, output_batch = item
             if accum_counter == 0:
                 remaining_batches = num_train_batches - batch_idx + 1
                 window_size = min(gradient_accumulation_steps, remaining_batches)
 
             with torch.amp.autocast("cuda"):
-                output_q = module_output(input_batch)
+                output_q = module_output(input_batch, extra_batch)
                 batch_loss = loss(output_batch, output_q)
                 loss_value = batch_loss / window_size
 
@@ -208,11 +239,11 @@ def optimize_module(
                 accum_loss = 0.0
 
         with torch.no_grad(), torch.amp.autocast("cuda"):
-            val_loss_value = loss_batches(val_input_batches, val_output_batches)
+            val_loss_value = loss_batches(val_input_batches, val_extra_batches, val_output_batches)
 
         if val_loss_value < best_val_loss:
             best_val_loss = val_loss_value
-            best_sd = deepcopy(module.state_dict())
+            best_sd = {k: v.cpu() for k, v in module.state_dict().items()}
             early_stop_counter = 0
         else:
             early_stop_counter += 1
@@ -237,5 +268,6 @@ def optimize_module(
     progress_bar.close()
     logger.info(f"Best val loss: {best_val_loss.item()}, Original val loss: {original_val_loss.item()}")
 
-    module.load_state_dict(best_sd)
+    _device = next(module.parameters()).device
+    module.load_state_dict({k: v.to(_device) for k, v in best_sd.items()})
     return current_step
